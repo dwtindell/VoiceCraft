@@ -1,0 +1,273 @@
+VoiceMorph/
+  CMakeLists.txt
+  source/
+    PluginProcessor.h
+    PluginProcessor.cpp
+    PluginEditor.h
+    PluginEditor.cpp
+    PresetMorph.h
+
+cmake_minimum_required(VERSION 3.22)
+project(VoiceMorph VERSION 0.1.0)
+
+set(CMAKE_CXX_STANDARD 17)
+
+# Point this to your JUCE folder (or use FetchContent if you prefer)
+set(JUCE_DIR "C:/JUCE")  # <-- change
+add_subdirectory(${JUCE_DIR} JUCE)
+
+juce_add_plugin(VoiceMorph
+  COMPANY_NAME "Warriors For Light"
+  PRODUCT_NAME "VoiceMorph"
+  FORMATS VST3 Standalone
+  IS_SYNTH FALSE
+  NEEDS_MIDI_INPUT FALSE
+  NEEDS_MIDI_OUTPUT FALSE
+  IS_MIDI_EFFECT FALSE
+  COPY_PLUGIN_AFTER_BUILD TRUE
+  PLUGIN_MANUFACTURER_CODE WFL1
+  PLUGIN_CODE VM01
+)
+
+target_sources(VoiceMorph PRIVATE
+  source/PluginProcessor.cpp
+  source/PluginProcessor.h
+  source/PluginEditor.cpp
+  source/PluginEditor.h
+  source/PresetMorph.h
+)
+
+target_compile_definitions(VoiceMorph PRIVATE
+  JUCE_WEB_BROWSER=0
+  JUCE_USE_CURL=0
+)
+
+target_link_libraries(VoiceMorph PRIVATE
+  juce::juce_audio_utils
+  juce::juce_dsp
+)
+  using Choice = juce::AudioParameterChoice;
+
+params.push_back(std::make_unique<Choice>(
+  "pitchMode", "Pitch Mode",
+  juce::StringArray { "Off", "A: Keyless", "B: Key-aware" }, 1));
+
+params.push_back(std::make_unique<Choice>(
+  "keyRoot", "Key",
+  juce::StringArray { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }, 0));
+
+params.push_back(std::make_unique<Choice>(
+  "scaleType", "Scale",
+  juce::StringArray { "Major", "Natural Minor", "Harmonic Minor", "Melodic Minor" }, 0));
+#pragma once
+#include <JuceHeader.h>
+
+// Smoothly morph a set of normalized parameters [0..1] over N samples.
+struct PresetMorph
+{
+  void prepare(double sr)
+  {
+    sampleRate = sr;
+    active = false;
+    pos = 0;
+    length = 0;
+  }
+
+  void start(const std::unordered_map<juce::String, float>& fromNorm,
+             const std::unordered_map<juce::String, float>& toNorm,
+             int morphMs = 60)
+  {
+    from = fromNorm;
+    to = toNorm;
+
+    length = juce::jmax(1, (int) std::round(sampleRate * (morphMs / 1000.0)));
+    pos = 0;
+    active = true;
+  }
+
+  bool isActive() const { return active; }
+
+  // t in [0..1]
+  float alpha() const
+  {
+    if (!active) return 1.0f;
+    return juce::jlimit(0.0f, 1.0f, (float)pos / (float)length);
+  }
+
+  // Smoothstep for nicer feel
+  float eased() const
+  {
+    float t = alpha();
+    return t * t * (3.0f - 2.0f * t);
+  }
+
+  void advance(int numSamples)
+  {
+    if (!active) return;
+    pos += numSamples;
+    if (pos >= length) { active = false; }
+  }
+
+  // Get the morphed normalized value for a paramID, or fallback.
+  float get(const juce::String& id, float fallback) const
+  {
+    if (!active) return (to.count(id) ? to.at(id) : fallback);
+
+    auto itF = from.find(id);
+    auto itT = to.find(id);
+    if (itF == from.end() || itT == to.end()) return fallback;
+
+    float a = eased();
+    return itF->second + a * (itT->second - itF->second);
+  }
+
+  // Use this to decide when to apply enums
+  bool nearEnd() const
+  {
+    return !active || alpha() > 0.85f;
+  }
+
+private:
+  double sampleRate = 48000.0;
+  bool active = false;
+  int pos = 0;
+  int length = 0;
+
+  std::unordered_map<juce::String, float> from, to;
+};
+#include "PresetMorph.h"
+
+class VoiceMorphAudioProcessor : public juce::AudioProcessor
+{
+  // ...
+public:
+  void saveFavorite(const juce::String& name);
+  void loadFavorite(int index);
+  void deleteFavorite(int index);
+
+private:
+  PresetMorph presetMorph;
+
+  // For enum params, we stage them and apply near the end of morph
+  struct PendingEnums
+  {
+    bool hasPending = false;
+    int pitchMode = 1;
+    int keyRoot = 0;
+    int scaleType = 0;
+  } pendingEnums;
+
+  // Helper to capture current normalized values
+  std::unordered_map<juce::String, float> captureNormalizedParams() const;
+  void applyPendingEnumsIfReady();
+
+  double srCached = 48000.0;
+};
+srCached = sampleRate;
+presetMorph.prepare(sampleRate);
+std::unordered_map<juce::String, float> VoiceMorphAudioProcessor::captureNormalizedParams() const
+{
+  std::unordered_map<juce::String, float> m;
+  for (auto* p : apvts.getParameters())
+    if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(p))
+      m[rp->paramID] = rp->getValue(); // normalized 0..1
+  return m;
+}
+void VoiceMorphAudioProcessor::loadFavorite(int index)
+{
+  auto favRoot = apvts.state.getChildWithName("FAVORITES");
+  if (!favRoot.isValid() || index < 0 || index >= favRoot.getNumChildren()) return;
+
+  auto fav = favRoot.getChild(index);
+  auto params = fav.getChildWithName("PARAMS");
+  if (!params.isValid()) return;
+
+  // Capture current
+  auto from = captureNormalizedParams();
+
+  // Build target normalized map
+  std::unordered_map<juce::String, float> to = from;
+
+  for (auto* p : apvts.getParameters())
+  {
+    if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(p))
+    {
+      if (params.hasProperty(rp->paramID))
+        to[rp->paramID] = (float) params.getProperty(rp->paramID);
+    }
+  }
+
+  // Stage enum values; we won't apply them until near end to avoid pitch jumps
+  auto* pitchModeP = apvts.getParameter("pitchMode");
+  auto* keyRootP   = apvts.getParameter("keyRoot");
+  auto* scaleTypeP = apvts.getParameter("scaleType");
+
+  pendingEnums.hasPending = true;
+  pendingEnums.pitchMode  = (int) std::round(to["pitchMode"]  *  (pitchModeP ? pitchModeP->getNormalisableRange().end : 1.0f));
+  pendingEnums.keyRoot    = (int) std::round(to["keyRoot"]    *  (keyRootP   ? keyRootP->getNormalisableRange().end   : 11.0f));
+  pendingEnums.scaleType  = (int) std::round(to["scaleType"]  *  (scaleTypeP ? scaleTypeP->getNormalisableRange().end : 3.0f));
+
+  // Start smooth morph for continuous params
+  presetMorph.start(from, to, 60);
+
+  // Update the song preset label in state (UI will show it)
+  apvts.state.setProperty("songPreset", fav.getProperty("name").toString(), nullptr);
+}
+const bool morphing = presetMorph.isActive();
+
+// Read base values (APVTS)
+float x      = apvts.getRawParameterValue("x")->load();
+float y      = apvts.getRawParameterValue("y")->load();
+float range  = apvts.getRawParameterValue("range")->load();
+float weight = apvts.getRawParameterValue("weight")->load();
+float timbre = apvts.getRawParameterValue("timbre")->load();
+float natural= apvts.getRawParameterValue("natural")->load();
+float outDb  = apvts.getRawParameterValue("output")->load();
+
+int pitchMode = (int) apvts.getRawParameterValue("pitchMode")->load();
+int keyRoot   = (int) apvts.getRawParameterValue("keyRoot")->load();
+int scaleType = (int) apvts.getRawParameterValue("scaleType")->load();
+
+if (morphing)
+{
+  // Override with morphed normalized values for smooth transition
+  auto getN = [&](const char* id, float fallbackNorm)
+  {
+    return presetMorph.get(id, fallbackNorm);
+  };
+
+  // These params are already normalized in APVTS; convert back to their ranges if needed.
+  // x/y/range/weight/timbre/natural are 0..1 so direct:
+  x      = getN("x", x);
+  y      = getN("y", y);
+  range  = getN("range", range);
+  weight = getN("weight", weight);
+  timbre = getN("timbre", timbre);
+  natural= getN("natural", natural);
+
+  // output is -24..+24 dB, so interpret normalized to dB:
+  float outNorm = getN("output", apvts.getParameter("output")->getValue());
+  outDb = juce::jmap(outNorm, -24.0f, 24.0f);
+
+  // Hold enums steady until near end (prevents sudden pitch mode/key snap)
+  if (presetMorph.nearEnd() && pendingEnums.hasPending)
+  {
+    // Apply pending enum choices now (safe moment)
+    apvts.getParameter("pitchMode")->setValueNotifyingHost(presetMorph.get("pitchMode", apvts.getParameter("pitchMode")->getValue()));
+    apvts.getParameter("keyRoot")->setValueNotifyingHost(presetMorph.get("keyRoot", apvts.getParameter("keyRoot")->getValue()));
+    apvts.getParameter("scaleType")->setValueNotifyingHost(presetMorph.get("scaleType", apvts.getParameter("scaleType")->getValue()));
+    pendingEnums.hasPending = false;
+  }
+
+  // Short safety gain ramp across the block while morphing
+  // (prevents zipper noise in downstream stages)
+  float a = presetMorph.alpha();               // 0..1
+  float safety = 0.90f + 0.10f * a;            // starts slightly down, returns to 1.0
+  buffer.applyGain(safety);
+
+  presetMorph.advance(buffer.getNumSamples());
+}
+float g = juce::Decibels::decibelsToGain(outDb);
+static float lastG = 1.0f;
+buffer.applyGainRamp(0, buffer.getNumSamples(), lastG, g);
+lastG = g;
